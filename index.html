@@ -12,7 +12,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <!-- Firebase SDK -->
     <script type="module">
-      import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+      import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
       import {
         getFirestore,
         collection,
@@ -21,7 +21,9 @@
         getDoc,
         doc,
         updateDoc,
+        setDoc,
         deleteDoc,
+        onSnapshot,
         query,
         where,
         orderBy,
@@ -36,7 +38,10 @@
       import {
         getAuth,
         signInWithEmailAndPassword,
+        createUserWithEmailAndPassword,
+        deleteUser,
         signOut,
+        onAuthStateChanged,
       } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 
       const firebaseConfig = {
@@ -78,6 +83,65 @@
       window.__bbAuth = auth;
       window.__bbSignIn = signInWithEmailAndPassword;
       window.__bbSignOut = signOut;
+
+      // Watch the signed-in user's own role record, so disabling or deleting
+      // someone also signs them out of any dashboard they have open.
+      let stopWatchingAccess = null;
+      onAuthStateChanged(auth, (user) => {
+        stopWatchingAccess?.();
+        stopWatchingAccess = user
+          ? onSnapshot(
+              doc(db, "userRoles", user.uid),
+              (snap) => {
+                if (snap.metadata.fromCache) return; // offline: wait for server
+                window.__bbAccessChanged?.(
+                  user,
+                  snap.exists() ? snap.data() : null,
+                );
+              },
+              (e) => console.warn("Access watch stopped:", e.code),
+            )
+          : null;
+      });
+
+      // Creates a login plus its userRoles record. A second, temporary Firebase
+      // app is used because creating a user signs that user in, which would
+      // otherwise sign the admin out.
+      window.__bbCreateUser = async ({ email, password, name, role, dept }) => {
+        if (!auth.currentUser) throw { code: "bb/not-signed-in" };
+        const tempApp = initializeApp(firebaseConfig, "add-user-" + Date.now());
+        try {
+          const tempAuth = getAuth(tempApp);
+          const { user } = await createUserWithEmailAndPassword(
+            tempAuth,
+            email,
+            password,
+          );
+          try {
+            await setDoc(doc(db, "userRoles", user.uid), {
+              email: user.email,
+              name,
+              role,
+              dept,
+              active: true,
+              createdAt: serverTimestamp(),
+              createdBy: auth.currentUser.email,
+            });
+          } catch (e) {
+            // No role saved: remove the login so the email can be used again
+            try {
+              await deleteUser(user);
+            } catch (undoErr) {
+              console.error("Could not remove the unfinished login:", undoErr);
+              throw { code: "bb/orphan-login" };
+            }
+            throw e;
+          }
+          return user.uid;
+        } finally {
+          await deleteApp(tempApp).catch(() => {});
+        }
+      };
     </script>
     <link
       href="https://fonts.googleapis.com/css2?family=Syne:wght@400;500;600;700;800&family=DM+Mono:wght@300;400;500&family=DM+Sans:wght@300;400;500;600&display=swap"
@@ -2561,6 +2625,7 @@
           <div class="panel" id="panel-health"></div>
           <!-- LOGIN ACTIVITY PANEL -->
           <div class="panel" id="panel-logins"></div>
+          <div class="panel" id="panel-users"></div>
           <div class="panel" id="panel-complaints"></div>
           <div class="panel" id="panel-metrics"></div>
         </div>
@@ -3828,6 +3893,7 @@
               const q = query(
                 collection(db, "loginSessions"),
                 where("id", "==", storedId),
+                where("username", "==", user.username),
               );
               const snap = await getDocs(q);
               if (!snap.empty) {
@@ -3874,6 +3940,7 @@
         }
 
         const sid = currentSessionId;
+        const username = currentUser?.username || "";
         currentSessionId = null;
         try {
           localStorage.removeItem("bb_current_session_id");
@@ -3916,6 +3983,7 @@
             const q = query(
               collection(db, "loginSessions"),
               where("id", "==", sid),
+              where("username", "==", username),
             );
             const snap = await getDocs(q);
 
@@ -3952,6 +4020,7 @@
       async function touchSession() {
         if (!currentSessionId) return;
         const sid = currentSessionId;
+        const username = currentUser?.username || "";
 
         // Update local cache
         const cache = window._loginSessionsCache || [];
@@ -3965,6 +4034,7 @@
           const q = query(
             collection(db, "loginSessions"),
             where("id", "==", sid),
+            where("username", "==", username),
           );
           const snap = await getDocs(q);
           if (!snap.empty && !snap.docs[0].data().logoutTs) {
@@ -4054,6 +4124,7 @@
         finance: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 1 0 0 7h5a3.5 3.5 0 1 1 0 7H6"/></svg>`,
         staff: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
         health: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>`,
+        users: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="7" r="4"/><path d="M2 21v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2"/><path d="M19 8v6M16 11h6"/></svg>`,
         logins: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>`,
         complaints: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
         metrics: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>`,
@@ -4131,6 +4202,14 @@
           restricted: false,
           staffOnly: false,
           loginsOnly: true,
+        },
+        {
+          id: "users",
+          label: "Users",
+          dept: "all",
+          restricted: false,
+          staffOnly: false,
+          usersOnly: true,
         },
               {
           id: "complaints",
@@ -4220,67 +4299,40 @@
       /* ══════════════════════════════════════════
    AUTH
 ══════════════════════════════════════════ */
+      // Only the owner keeps a built-in role, so they can never be locked out.
+      // Everyone else's access comes from userRoles in Firestore.
+      const OWNER_EMAIL = "nickyjay013@gmail.com";
       const USER_ROLE_MAP = {
-        "nickyjay013@gmail.com": {
+        [OWNER_EMAIL]: {
           name: "Super Admin",
           role: "superadmin",
           dept: "all",
         },
-        "chiefdirector@bestbrain.local": {
-          name: "Bacon Atsu Amengor",
-          role: "chief_director",
-          dept: "all",
-        },
-        "goldentouchpaintings@gmail.com": {
-          name: "Francis Vinyo",
-          role: "managing_director",
-          dept: "all",
-        },
-        "bestbraina7@gmail.com": {
-          name: "Victoria Governor",
-          role: "general_manager",
-          dept: "all",
-        },
-        "atsumd1@gmail.com": {
-          name: "Atsu Mensah Daniel",
-          role: "mis_manager",
-          dept: "all",
-        },
-        "accountant@bestbrain.local": {
-          name: "Accountant",
-          role: "accountant",
-          dept: "all",
-        },
-        "euniceadepawhite@gmail.com": {
-          name: "Adepa Eunice",
-          role: "assistant",
-          dept: "all",
-        },
-        "secretary1@bestbrain.local": {
-          name: "Secretaries",
-          role: "secretary",
-          dept: "secretaries",
-        },
-        "production1@bestbrain.local": {
-          name: "Mavis Oppong",
-          role: "staff",
-          dept: "production",
-        },
-        "amenyogabriel2@gmail.com": {
-          name: "Gabriel Amenyo",
-          role: "exams_cordinator",
-          dept: "exams",
-        },
-        "debtoffice@bestbrain.local": {
-          name: "Debt Officer",
-          role: "staff",
-          dept: "debt",
-        },
-        "salesrep1@bestbrain.local": {
-          name: "Nicholas Adebayo",
-          role: "manager",
-          dept: "sales",
-        },
+      };
+
+      // Called when the signed-in user's role record changes on the server
+      window.__bbAccessChanged = (fbUser, record) => {
+        if (!currentUser || currentUser.uid !== fbUser.uid) return;
+        if (fbUser.email === OWNER_EMAIL && !record) return;
+        if (!record || record.active === false) {
+          if (fbUser.email === OWNER_EMAIL) return;
+          doLogout().then(() => {
+            const errEl = document.getElementById("login-error");
+            errEl.textContent = record
+              ? "Your account has been disabled. Contact the Super Admin."
+              : "Your account has been removed. Contact the Super Admin.";
+            errEl.style.display = "block";
+          });
+          return;
+        }
+        if (record.name && record.name !== currentUser.name) {
+          currentUser.name = record.name;
+          localStorage.setItem("bb_session_user", JSON.stringify(currentUser));
+          document.getElementById("nav-username").textContent = record.name;
+          document.getElementById("nav-avatar").textContent = record.name
+            .slice(0, 2)
+            .toUpperCase();
+        }
       };
 
       async function doLogin() {
@@ -4316,9 +4368,10 @@
 
           // ── Look up role/name/dept from Firestore (userRoles/{uid}) ──
           // This is what setup-users.js writes when you run `npm run setup`.
-          // Falls back to the old hardcoded USER_ROLE_MAP only if Firestore
-          // is unreachable, so people aren't locked out by a network blip.
+          // There is no fallback for other accounts: it would let disabled or
+          // deleted users back in.
           let profile = null;
+          let denied = "Account not authorised for this dashboard.";
           try {
             const fb = window.__bbFB;
             if (fb) {
@@ -4328,24 +4381,29 @@
                 const r = roleSnap.data();
                 if (r.active !== false) {
                   profile = { name: r.name, role: r.role, dept: r.dept };
+                } else {
+                  denied =
+                    "Your account has been disabled. Contact the Super Admin.";
                 }
               }
             }
           } catch (roleErr) {
             console.warn(
-              "userRoles lookup failed, trying fallback map:",
+              "userRoles lookup failed:",
               roleErr,
             );
+            denied =
+              "Could not check your access. Check your connection and try again.";
           }
 
-          // Fallback for any account not yet migrated to userRoles
+          // The owner always gets in
           if (!profile) {
             profile = USER_ROLE_MAP[fbUser.email] || null;
           }
 
           if (!profile) {
             await window.__bbSignOut(auth);
-            errEl.textContent = "Account not authorised for this dashboard.";
+            errEl.textContent = denied;
             errEl.style.display = "block";
             loginBtn.textContent = "Sign In ";
             loginBtn.disabled = false;
@@ -4412,6 +4470,9 @@
         document.getElementById("login-user").value = "";
         document.getElementById("login-pass").value = "";
         document.getElementById("login-error").style.display = "none";
+        const loginBtn = document.querySelector(".btn-login");
+        loginBtn.textContent = "Sign In";
+        loginBtn.disabled = false;
 
         setTimeout(() => document.getElementById("login-user")?.focus(), 120);
       }
@@ -4464,6 +4525,7 @@
         function canSeeTab(tab) {
         if (tab.hidden) return false;
         const p = PERMISSIONS[currentUser.role];
+        if (tab.usersOnly) return currentUser.role === "superadmin";
         if (tab.healthOnly)
           return [
             "superadmin",
@@ -4471,13 +4533,7 @@
             "managing_director",
             "chief_director",
           ].includes(currentUser.role);
-        if (tab.loginsOnly)
-          return [
-            "superadmin",
-            "general_manager",
-            "managing_director",
-            "chief_director",
-          ].includes(currentUser.role);
+        if (tab.loginsOnly) return currentUser.role === "superadmin";
         if (tab.metricsOnly)
           return [
             "superadmin",
@@ -4509,6 +4565,7 @@
                TAB_CONFIG.forEach((tab) => {
           if (tab.hidden) return; // not ready to show yet
           const visible = canSeeTab(tab);
+          if ((tab.usersOnly || tab.loginsOnly) && !visible) return; // Super Admin only
           const btn = document.createElement("button");
           btn.className = "nav-btn" + (visible ? "" : " locked");
           btn.id = "nav-" + tab.id;
@@ -5250,6 +5307,9 @@
             break;
           case "logins":
             renderLogins(panel);
+            break;
+          case "users":
+            renderUsers(panel);
             break;
           case "complaints":
             renderComplaints(panel);
@@ -10812,7 +10872,282 @@ ${
       let loginsFilterRole = "";
       let loginsFilterStatus = "";
       let loginsSearchQ = "";
+      /* ══════════════════════════════════════════
+   USERS (Super Admin only)
+══════════════════════════════════════════ */
+      const USER_DEPTS = {
+        all: "All departments",
+        secretaries: "Secretaries",
+        production: "Production",
+        exams: "Registration Portal",
+        sales: "Exams Office",
+        debt: "Debt Office",
+      };
+      // Department filled in when a role is picked ("" = must be chosen)
+      const ROLE_DEFAULT_DEPT = {
+        secretary: "secretaries",
+        exams_cordinator: "exams",
+        staff: "",
+      };
+      const roleLabel = (r) =>
+        (r || "—").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+
+      function renderUsers(panel) {
+        if (currentUser.role !== "superadmin") {
+          panel.innerHTML = `<div class="restricted-wrap"><h3>Access Restricted</h3><p>Only the Super Admin can manage users.</p></div>`;
+          return;
+        }
+        panel.innerHTML = `
+    <div class="sh"><div class="sh-left"><div class="sh-title">Add User</div></div></div>
+    <form onsubmit="submitNewUser(event)" autocomplete="off" style="background:var(--bg1);border:1px solid var(--border);border-radius:var(--r-lg);padding:20px;margin-bottom:28px;max-width:760px">
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label" for="nu-name">Full Name <span class="req">*</span></label>
+          <input class="form-input" id="nu-name" required>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="nu-email">Email <span class="req">*</span></label>
+          <input type="email" class="form-input" id="nu-email" autocomplete="off" required>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label" for="nu-role">Role <span class="req">*</span></label>
+          <select class="form-select" id="nu-role" onchange="newUserRoleChanged()" required>
+            <option value="">Select role</option>
+            ${Object.keys(PERMISSIONS)
+              .map((r) => `<option value="${r}">${roleLabel(r)}</option>`)
+              .join("")}
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="nu-dept">Department <span class="req">*</span></label>
+          <select class="form-select" id="nu-dept" required>
+            <option value="">Select department</option>
+            ${Object.entries(USER_DEPTS)
+              .map(([v, l]) => `<option value="${v}">${l}</option>`)
+              .join("")}
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label" for="nu-pass">Password <span class="req">*</span></label>
+          <input type="password" class="form-input" id="nu-pass" autocomplete="new-password" minlength="8" placeholder="At least 8 characters" required>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="nu-pass2">Confirm Password <span class="req">*</span></label>
+          <input type="password" class="form-input" id="nu-pass2" autocomplete="new-password" minlength="8" required>
+        </div>
+      </div>
+      <div id="nu-error" role="alert" style="display:none;color:var(--red);font-size:13px;margin:4px 0 12px"></div>
+      <button type="submit" class="btn-add-staff" id="nu-submit">Create User</button>
+    </form>
+    <div class="sh"><div class="sh-left"><div class="sh-title">Users</div><span class="sh-count" id="users-count"></span></div></div>
+    <div id="users-table-wrap">${loading()}</div>`;
+        loadUsersTable();
+      }
+
+      function newUserRoleChanged() {
+        const role = document.getElementById("nu-role").value;
+        document.getElementById("nu-dept").value = !role
+          ? ""
+          : (ROLE_DEFAULT_DEPT[role] ?? "all");
+      }
+
+      let usersList = [];
+
+      // Runs one change on a user's role record, then reloads the list
+      async function changeUser(work, doneMsg) {
+        if (currentUser?.role !== "superadmin") return;
+        try {
+          const fb = await staffDb();
+          if (!fb) throw new Error("Firebase not ready");
+          await work(fb);
+          showToast(doneMsg);
+        } catch (e) {
+          console.error("User change failed:", e);
+          showToast(
+            e.code === "permission-denied"
+              ? "Not saved: the Firestore rules do not allow this"
+              : "Not saved. Please try again.",
+          );
+        }
+        await loadUsersTable();
+      }
+
+      const updateUserRecord = (fb, u, fields) =>
+        fb.updateDoc(fb.doc(fb.db, "userRoles", u.uid), {
+          ...fields,
+          updatedAt: fb.serverTimestamp(),
+          updatedBy: currentUser.username,
+        });
+
+      function editUserName(i) {
+        const cell = document.getElementById("user-name-" + i);
+        cell.innerHTML = `<form style="display:flex;gap:6px;align-items:center" onsubmit="saveUserName(event, ${i})">
+          <input class="form-input" aria-label="User name" style="min-width:170px;padding:6px 10px" required>
+          <button type="submit" class="btn-sm btn-edit">Save</button>
+          <button type="button" class="btn-sm btn-edit" onclick="loadUsersTable()">Cancel</button>
+        </form>`;
+        const input = cell.querySelector("input");
+        input.value = usersList[i].name || "";
+        input.focus();
+      }
+
+      function saveUserName(e, i) {
+        e.preventDefault();
+        const name = e.target.querySelector("input").value.trim();
+        if (!name) return showToast("Enter a name");
+        const u = usersList[i];
+        changeUser((fb) => updateUserRecord(fb, u, { name }), "Name updated");
+      }
+
+      function toggleUserActive(i) {
+        const u = usersList[i];
+        const enable = u.active === false;
+        if (
+          !enable &&
+          !confirm(
+            `Disable ${u.name}?\n\nThey will be signed out and cannot sign in until you enable them again.`,
+          )
+        )
+          return;
+        changeUser(
+          (fb) => updateUserRecord(fb, u, { active: enable }),
+          `${u.name} ${enable ? "enabled" : "disabled"}`,
+        );
+      }
+
+      function deleteUserAccess(i) {
+        const u = usersList[i];
+        if (
+          !confirm(
+            `Delete ${u.name} (${u.email || "no email"})?\n\nTheir role is removed for good and they lose access. This cannot be undone.`,
+          )
+        )
+          return;
+        changeUser(
+          (fb) => fb.deleteDoc(fb.doc(fb.db, "userRoles", u.uid)),
+          `${u.name} deleted`,
+        );
+      }
+
+      async function loadUsersTable() {
+        let html;
+        let count = "";
+        try {
+          const fb = await staffDb();
+          if (!fb) throw new Error("Firebase not ready");
+          const snap = await fb.getDocs(fb.collection(fb.db, "userRoles"));
+          const users = snap.docs
+            .map((d) => ({ ...d.data(), uid: d.id }))
+            .sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+          usersList = users;
+          count = users.length + (users.length === 1 ? " user" : " users");
+          html = `<div class="table-wrap scroll"><table>
+      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Department</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody>${
+        users
+          .map(
+            (u, i) => `<tr>
+        <td id="user-name-${i}">${escapeHtmlMetrics(u.name || "—")}</td>
+        <td>${escapeHtmlMetrics(u.email || "—")}</td>
+        <td>${escapeHtmlMetrics(roleLabel(u.role))}</td>
+        <td>${escapeHtmlMetrics(USER_DEPTS[u.dept] || u.dept || "—")}</td>
+        <td><span class="badge ${u.active === false ? "badge-red" : "badge-green"}">${u.active === false ? "Disabled" : "Active"}</span></td>
+        <td><div class="btn-row">
+          <button type="button" class="btn-sm btn-edit" onclick="editUserName(${i})">Edit name</button>
+          ${
+            u.uid === currentUser.uid || u.email === OWNER_EMAIL
+              ? ""
+              : `<button type="button" class="btn-sm btn-edit" onclick="toggleUserActive(${i})">${u.active === false ? "Enable" : "Disable"}</button>
+          <button type="button" class="btn-sm btn-delete" onclick="deleteUserAccess(${i})">Delete</button>`
+          }
+        </div></td>
+      </tr>`,
+          )
+          .join("") ||
+        `<tr class="empty-row"><td colspan="6">No users recorded yet.</td></tr>`
+      }</tbody></table></div>`;
+        } catch (e) {
+          console.error("Could not load users:", e);
+          html = `<p style="color:var(--text2);font-size:13px">Could not load the user list${e.code === "permission-denied" ? ": the Firestore rules do not allow this account to read userRoles" : ""}.</p>`;
+        }
+        const wrap = document.getElementById("users-table-wrap");
+        if (!wrap) return;
+        wrap.innerHTML = html;
+        document.getElementById("users-count").textContent = count;
+      }
+
+      async function submitNewUser(e) {
+        e.preventDefault();
+        if (currentUser?.role !== "superadmin") return;
+        const form = e.target;
+        const val = (id) => document.getElementById(id).value;
+        const errEl = document.getElementById("nu-error");
+        const btn = document.getElementById("nu-submit");
+        const fail = (msg) => {
+          errEl.textContent = msg;
+          errEl.style.display = "block";
+        };
+        errEl.style.display = "none";
+
+        const name = val("nu-name").trim();
+        const email = val("nu-email").trim().toLowerCase();
+        const role = val("nu-role");
+        const dept = val("nu-dept");
+        const password = val("nu-pass");
+        if (!name) return fail("Enter the user's full name.");
+        if (password !== val("nu-pass2"))
+          return fail("The passwords do not match.");
+        if (role === "staff" && dept === "all")
+          return fail("Choose a specific department for a Staff user.");
+
+        btn.disabled = true;
+        btn.textContent = "Creating…";
+        try {
+          if (!window.__bbCreateUser) throw { code: "bb/not-ready" };
+          await window.__bbCreateUser({ email, password, name, role, dept });
+          form.reset();
+          showToast(`${name} can now sign in`);
+          loadUsersTable();
+        } catch (err) {
+          console.error("Create user failed:", err.code, err.message);
+          fail(
+            {
+              "auth/email-already-in-use":
+                "This email already has a login. If you deleted this user before, also delete the login in Firebase under Authentication, then try again.",
+              "auth/invalid-email": "Enter a valid email address.",
+              "auth/weak-password": "Choose a stronger password.",
+              "auth/password-does-not-meet-requirements":
+                "The password does not meet the Firebase password policy.",
+              "auth/operation-not-allowed":
+                "Creating email/password accounts is turned off in Firebase Authentication.",
+              "auth/admin-restricted-operation":
+                "Creating accounts from the app is turned off in Firebase Authentication.",
+              "auth/network-request-failed":
+                "No internet connection. Check your network.",
+              "permission-denied":
+                "Not created: the Firestore rules do not allow this account to write to userRoles.",
+              "bb/orphan-login":
+                "The login was created but its role was not saved. Delete the login in Firebase Authentication, then try again.",
+              "bb/not-signed-in":
+                "Your sign-in has expired. Log out, sign in again and retry.",
+              "bb/not-ready": "Firebase is still loading. Try again shortly.",
+            }[err.code] || "Could not create the user. Please try again.",
+          );
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Create User";
+        }
+      }
+
       async function renderLogins(panel) {
+        if (currentUser.role !== "superadmin") {
+          panel.innerHTML = `<div class="restricted-wrap"><h3>Access Restricted</h3><p>Only the Super Admin can view login activity.</p></div>`;
+          return;
+        }
         touchSession();
         panel.innerHTML = `<div class="loading-wrap"><div class="spinner"></div></div>`;
         await loadLoginSessionsFromFirestore();
